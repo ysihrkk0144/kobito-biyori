@@ -61,7 +61,11 @@ let userDrew = false;
 
 // 遊べる範囲（ステージ）: 画面の端から少し内側に取る。下はスマホの戻る/ホーム操作と被らないよう広め
 let STAGE = { l: 14, t: 70, r: 400, b: 700 };
-const MARGIN_SIDE = 14, MARGIN_BOTTOM = 110, MARGIN_TOP_EXTRA = 10;
+// APK（WebView）やホーム画面追加時はブラウザのUIがないので下余白を詰める。
+// ブラウザ版は戻る・ホームボタンの誤タップ防止で110px空ける
+const IS_APP = /; wv\)/.test(navigator.userAgent) ||
+  !!(window.matchMedia && matchMedia('(display-mode: standalone)').matches);
+const MARGIN_SIDE = 14, MARGIN_BOTTOM = IS_APP ? 24 : 110, MARGIN_TOP_EXTRA = 10;
 function computeStage() {
   const barH = document.getElementById('bar').offsetHeight || 52;
   STAGE = {
