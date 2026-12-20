@@ -1,0 +1,766 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>こびと日和</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#fdf6e3; font-family:sans-serif; }
+  #bar {
+    position:fixed; top:0; left:0; right:0; z-index:10;
+    display:flex; gap:10px; align-items:center; flex-wrap:wrap;
+    padding:8px 10px; background:rgba(255,255,255,.92); border-bottom:1px solid #ddd;
+  }
+  .palette { display:flex; gap:6px; align-items:stretch; }
+  .palette .lbl { font-size:11px; color:#999; align-self:center; margin-right:2px; }
+  button.tool {
+    display:flex; flex-direction:column; align-items:center; gap:1px;
+    min-width:60px; padding:6px 8px 5px; border-radius:12px; border:2px solid #bbb;
+    background:#fff; cursor:pointer; font-size:12px; color:#333;
+  }
+  button.tool .ic { font-size:19px; line-height:1.1; }
+  button.tool.on { border-color:#e07b39; background:#ffe9d6; font-weight:bold; }
+  .utils { display:flex; gap:6px; margin-left:auto; }
+  .utils button {
+    font-size:13px; padding:7px 11px; border-radius:999px; border:2px solid #ccc;
+    background:#f7f7f7; color:#555; cursor:pointer;
+  }
+  #hint { font-size:12px; color:#666; width:100%; }
+  canvas { display:block; touch-action:none; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <div class="palette">
+    <span class="lbl">道具</span>
+    <button id="btnPen" class="tool on"><span class="ic">✏️</span>線</button>
+    <button id="btnCloud" class="tool"><span class="ic">☁️</span>雲</button>
+    <button id="btnSeed" class="tool"><span class="ic">🌱</span>種</button>
+    <button id="btnErase" class="tool"><span class="ic">🧽</span>消しゴム</button>
+  </div>
+  <div class="utils">
+    <button id="btnAdd">＋ こびと</button>
+    <button id="btnReset">リセット</button>
+  </div>
+  <span id="hint">線：指で引くと足場になるよ。こびとをタップすると跳ねるよ。</span>
+</div>
+<canvas id="cv"></canvas>
+<script>
+'use strict';
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+
+let segments = [];   // {x1,y1,x2,y2,dx,dy,len}
+let dwarves = [];
+let clouds = [];     // {x,y,baseY,w,vx,phase,t,dx,dy}
+let rain = [];       // {x,y,vx,vy}
+let plants = [];     // {x,y,seg,growth,color,phase,t,falling,vy}
+let mode = 'pen';
+let userDrew = false;
+
+// 遊べる範囲（ステージ）: 画面の端から少し内側に取る。下はスマホの戻る/ホーム操作と被らないよう広め
+let STAGE = { l: 14, t: 70, r: 400, b: 700 };
+const MARGIN_SIDE = 14, MARGIN_BOTTOM = 110, MARGIN_TOP_EXTRA = 10;
+function computeStage() {
+  const barH = document.getElementById('bar').offsetHeight || 52;
+  STAGE = {
+    l: MARGIN_SIDE, t: barH + MARGIN_TOP_EXTRA,
+    r: W - MARGIN_SIDE, b: H - MARGIN_BOTTOM
+  };
+}
+
+const GRAV = 0.45, MAXFALL = 12, WALKABLE = 1.0; // 約57度まで登れる
+
+function makeSeg(x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  return { x1, y1, x2, y2, dx, dy, len: Math.hypot(dx, dy) };
+}
+function slopeAngle(s) { return Math.atan2(Math.abs(s.dy), Math.abs(s.dx)); }
+function isWalkable(s) { return slopeAngle(s) <= WALKABLE && s.len > 2; }
+function segYAt(s, x) {
+  if (Math.abs(s.dx) < 0.001) return null;
+  const t = (x - s.x1) / s.dx;
+  if (t < -0.02 || t > 1.02) return null;
+  return s.y1 + s.dy * t;
+}
+function distToSeg(px, py, s) {
+  const l2 = s.dx * s.dx + s.dy * s.dy;
+  let t = l2 ? ((px - s.x1) * s.dx + (py - s.y1) * s.dy) / l2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (s.x1 + s.dx * t), py - (s.y1 + s.dy * t));
+}
+
+function starterTerrain() {
+  segments = [];
+  segments.push(makeSeg(STAGE.l, STAGE.b, STAGE.r, STAGE.b));    // ステージ下辺＝床だけ（他の足場は置かない）
+}
+
+const COLORS = ['#e74c3c', '#3498db', '#27ae60', '#f39c12', '#9b59b6', '#e67e22', '#1abc9c'];
+function spawnDwarf(x) {
+  dwarves.push({
+    x: x !== undefined ? x : STAGE.l + (STAGE.r - STAGE.l) * (0.2 + Math.random() * 0.6),
+    y: STAGE.b, vx: 0, vy: 0,
+    dir: Math.random() < 0.5 ? -1 : 1,
+    state: 'walk', seg: segments[0], cloud: null, t: 0.5, pause: 0, pauseKind: null,
+    phase: Math.random() * 6.28, speed: 1.0 + Math.random() * 0.35,
+    color: COLORS[dwarves.length % COLORS.length],
+    surprise: 0,
+    // 気まぐれ（意思のある動き・第1段階）
+    think: 180 + Math.random() * 420, // 次の気まぐれまでのフレーム数
+    idle: 0, idleKind: null,          // 休憩中なら残りフレームと種類
+    speedMul: 1,                      // 速度の気まぐれ倍率
+    anim: Math.random() * 100,        // ポーズ用のアニメーション時計
+    goal: null,                       // 雨宿りの目的地 {x,timer,blocks,waiting}
+    rainCheck: Math.random() * 30     // 雨チェックの間隔タイマー
+  });
+  const d = dwarves[dwarves.length - 1];
+  d.t = (d.x - d.seg.x1) / (d.seg.dx || 1);
+}
+
+function findContinuation(d, endX, endY) {
+  let best = null, bestScore = -2;
+  for (const s of segments) {
+    if (s === d.seg || !isWalkable(s)) continue;
+    for (const end of [0, 1]) {
+      const ex = end === 0 ? s.x1 : s.x2, ey = end === 0 ? s.y1 : s.y2;
+      const dist = Math.hypot(ex - endX, ey - endY);
+      if (dist > 8) continue;
+      // その端点から進む向き
+      const ux = (end === 0 ? s.dx : -s.dx), uy = (end === 0 ? s.dy : -s.dy);
+      const ul = Math.hypot(ux, uy) || 1;
+      const score = (ux / ul) * d.dir; // 進みたい横方向と合うか
+      if (score > bestScore) { bestScore = score; best = { seg: s, t: end }; }
+    }
+  }
+  return bestScore > -0.3 ? best : null;
+}
+
+function startFall(d, vx) {
+  d.state = 'fall'; d.vx = vx || 0; d.vy = 0; d.seg = null; d.cloud = null;
+  d.idle = 0; d.idleKind = null; d.goal = null;
+}
+
+// ===== 雲 =====
+const MAX_CLOUDS = 6;
+// 雲の上面の高さ（真ん中が高く、端が少し下がる緩い弧）
+function cloudTopAt(c, x) {
+  const u = (x - c.x) / (c.w * 0.42);
+  return c.y - c.w * 0.34 + u * u * c.w * 0.13;
+}
+function removeCloud(c) {
+  clouds = clouds.filter(x => x !== c);
+  for (const d of dwarves) if (d.cloud === c && d.state === 'walk') startFall(d, 0);
+}
+// 描いた軌跡（円のつもり）から雲を作る。タップだけでも標準サイズの雲が出る
+function makeCloud(pts) {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of pts) {
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+  }
+  const bw = maxX - minX;
+  const w = bw < 24 ? 104 : Math.max(76, Math.min(190, bw * 1.15));
+  const cx = Math.max(STAGE.l + w * 0.42, Math.min(STAGE.r - w * 0.42, (minX + maxX) / 2));
+  const cy = Math.max(STAGE.t + 34, Math.min(STAGE.b - 70, (minY + maxY) / 2));
+  if (clouds.length >= MAX_CLOUDS) removeCloud(clouds[0]); // 一番古い雲が消える
+  clouds.push({
+    x: cx, y: cy, baseY: cy, w,
+    vx: (Math.random() < 0.5 ? -1 : 1) * (0.12 + Math.random() * 0.18),
+    phase: Math.random() * 6.28, t: 0, dx: 0, dy: 0
+  });
+}
+function updateClouds() {
+  for (const c of clouds) {
+    const px = c.x, py = c.y;
+    c.x += c.vx;
+    const half = c.w * 0.42;
+    if (c.x < STAGE.l + half) { c.x = STAGE.l + half; c.vx = Math.abs(c.vx); }
+    if (c.x > STAGE.r - half) { c.x = STAGE.r - half; c.vx = -Math.abs(c.vx); }
+    c.t += 0.02;
+    c.y = c.baseY + Math.sin(c.t + c.phase) * 3; // ゆっくり上下に揺れる
+    c.dx = c.x - px; c.dy = c.y - py;             // 乗っている小人を運ぶための移動量
+    if (rain.length < 500 && Math.random() < c.w / 140) {
+      rain.push({
+        x: c.x + (Math.random() - 0.5) * c.w * 0.8,
+        y: c.y + c.w * 0.20,
+        vx: -0.5, vy: 5.5 + Math.random() * 2.5
+      });
+    }
+  }
+  rain = rain.filter(r => {
+    const prevY = r.y;
+    r.x += r.vx; r.y += r.vy;
+    if (r.y >= STAGE.b) { waterPlants(r.x, segments[0]); return false; }
+    for (const s of segments) { // 線や床に当たったら消える（近くの植物に水やり）
+      const sy = segYAt(s, r.x);
+      if (sy !== null && prevY < sy && r.y >= sy) { waterPlants(r.x, s); return false; }
+    }
+    return true;
+  });
+}
+const PUFFS = [[-0.32, 0.03, 0.20], [-0.13, -0.09, 0.26], [0.09, -0.12, 0.29], [0.30, -0.01, 0.21], [0.0, 0.05, 0.24]];
+function drawCloud(c) {
+  ctx.fillStyle = 'rgba(150,175,205,.35)';
+  for (const [ox, oy, r] of PUFFS) {
+    ctx.beginPath(); ctx.arc(c.x + ox * c.w, c.y + oy * c.w + 4, r * c.w, 0, 6.29); ctx.fill();
+  }
+  ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = 'rgba(140,170,205,.5)'; ctx.lineWidth = 2;
+  for (const [ox, oy, r] of PUFFS) {
+    ctx.beginPath(); ctx.arc(c.x + ox * c.w, c.y + oy * c.w, r * c.w, 0, 6.29); ctx.fill(); ctx.stroke();
+  }
+}
+
+// ===== 植物（種まき→雨で成長） =====
+const MAX_PLANTS = 30;
+const FLOWER_COLORS = ['#e75480', '#f39c12', '#9b59b6', '#e74c3c', '#ffffff', '#ff8fab'];
+// (x,y) の下にある一番高い地面を探す
+function groundBelow(x, y) {
+  let best = null, bestY = Infinity;
+  for (const s of segments) {
+    if (!isWalkable(s)) continue;
+    const sy = segYAt(s, x);
+    if (sy === null || sy < y - 12) continue;
+    if (sy < bestY) { best = s; bestY = sy; }
+  }
+  return best ? { seg: best, y: bestY } : null;
+}
+function sowSeed(p) {
+  const g = groundBelow(p.x, p.y);
+  if (!g) return;
+  for (const pl of plants) { // 近くに既にあれば重ねてまかない
+    if (Math.abs(pl.x - p.x) < 14 && Math.abs(pl.y - g.y) < 10) return;
+  }
+  if (plants.length >= MAX_PLANTS) plants.shift();
+  plants.push({
+    x: p.x, y: g.y, seg: g.seg, growth: 0,
+    color: FLOWER_COLORS[Math.floor(Math.random() * FLOWER_COLORS.length)],
+    phase: Math.random() * 6.28, t: 0, falling: false, vy: 0
+  });
+}
+// 雨粒が地面に当たったとき、近くの植物に水をやる
+function waterPlants(x, seg) {
+  for (const pl of plants) {
+    if (pl.falling || pl.seg !== seg) continue;
+    if (Math.abs(pl.x - x) < 16) pl.growth = Math.min(1, pl.growth + 0.006);
+  }
+}
+function updatePlants() {
+  for (const p of plants) {
+    p.t += 0.03;
+    if (p.falling) { // 足場の線が消えたら落ちて、下の地面に根付く
+      p.vy = Math.min(p.vy + 0.35, 9);
+      const prevY = p.y;
+      p.y += p.vy;
+      const g = groundBelow(p.x, prevY - 1);
+      if (g && p.y >= g.y) { p.y = g.y; p.seg = g.seg; p.falling = false; p.vy = 0; }
+      else if (p.y >= STAGE.b) { p.y = STAGE.b; p.seg = segments[0]; p.falling = false; p.vy = 0; }
+    } else if (p.seg) {
+      const sy = segYAt(p.seg, p.x);
+      if (sy === null) { p.falling = true; p.vy = 0; p.seg = null; }
+      else p.y = sy;
+    }
+  }
+}
+function drawLeaf(x, y, dir) {
+  ctx.beginPath();
+  ctx.ellipse(x + dir * 6, y - 2, 7, 3.4, dir * -0.6, 0, 6.29);
+  ctx.fill();
+}
+function drawPlant(p) {
+  const g = p.growth;
+  if (g < 0.12) { // 種
+    ctx.fillStyle = '#8a6d3b';
+    ctx.beginPath(); ctx.ellipse(p.x, p.y - 2, 4, 3, 0, 0, 6.29); ctx.fill();
+    return;
+  }
+  const sway = Math.sin(p.t + p.phase) * 2 * g;
+  const h = 8 + g * 30;
+  const topX = p.x + sway, topY = p.y - h;
+  ctx.strokeStyle = '#3d9970'; ctx.lineWidth = 2.6; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(p.x, p.y);
+  ctx.quadraticCurveTo(p.x + sway * 0.3, p.y - h * 0.6, topX, topY); ctx.stroke();
+  ctx.fillStyle = '#57b47e';
+  if (g >= 0.25) drawLeaf(p.x + sway * 0.3, p.y - h * 0.45, -1);
+  if (g >= 0.45) drawLeaf(p.x + sway * 0.5, p.y - h * 0.65, 1);
+  if (g >= 0.9) { // 花
+    ctx.fillStyle = p.color;
+    for (let i = 0; i < 6; i++) {
+      const a = i / 6 * 6.283 + p.phase;
+      ctx.beginPath(); ctx.arc(topX + Math.cos(a) * 6, topY + Math.sin(a) * 6, 5, 0, 6.29); ctx.fill();
+    }
+    ctx.fillStyle = '#f7c948';
+    ctx.beginPath(); ctx.arc(topX, topY, 4, 0, 6.29); ctx.fill();
+  } else if (g >= 0.65) { // つぼみ
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.ellipse(topX, topY - 3, 4.5, 6.5, sway * 0.05, 0, 6.29); ctx.fill();
+  }
+}
+
+// ===== 雨宿り（意思のある動き・第2段階） =====
+// 今、雨に当たっているか（屋根＝頭上の緩い線があれば当たらない）
+function isRainedOn(d) {
+  if (d.cloud) return false;
+  for (const c of clouds) {
+    if (Math.abs(d.x - c.x) > c.w * 0.42) continue;
+    const srcY = c.y + c.w * 0.20;
+    if (srcY > d.y - 34) continue; // 雲が頭より下なら雨は当たらない
+    let roof = false;
+    for (const s of segments) {
+      const sy = segYAt(s, d.x);
+      if (sy !== null && sy > srcY && sy < d.y - 34) { roof = true; break; }
+    }
+    if (!roof) return true;
+  }
+  return false;
+}
+// 近くで雨が降っているか（屋根の下で待つかどうかの判定用）
+function isRainNearby(d) {
+  for (const c of clouds) {
+    if (Math.abs(d.x - c.x) <= c.w * 0.42 && c.y + c.w * 0.2 < d.y - 34) return true;
+  }
+  return false;
+}
+// 雨宿りできる場所（一番近い屋根の下）を探す。なければ null
+function findShelter(d) {
+  let bestX = null, bestDist = Infinity;
+  for (let x = STAGE.l + 8; x <= STAGE.r - 8; x += 6) {
+    let groundY = null;
+    for (const s of segments) {
+      if (!isWalkable(s)) continue;
+      const sy = segYAt(s, x);
+      if (sy === null || Math.abs(sy - d.y) > 100) continue;
+      if (groundY === null || Math.abs(sy - d.y) < Math.abs(groundY - d.y)) groundY = sy;
+    }
+    if (groundY === null) continue;
+    // 屋根は左右8pxの余裕を持って覆っていること（端で濡れる場所を避ける）。
+    // 手描きの線は短い線分の連なりなので、左右は別々の線分でもよい。
+    // 急な線でも屋根として数える（「へ」の字型の屋根もOK）
+    let roofL = false, roofR = false;
+    for (const s of segments) {
+      const syL = segYAt(s, x - 8), syR = segYAt(s, x + 8);
+      if (syL !== null && syL < groundY - 36) roofL = true;
+      if (syR !== null && syR < groundY - 36) roofR = true;
+      if (roofL && roofR) break;
+    }
+    if (!roofL || !roofR) continue;
+    const dist = Math.abs(x - d.x);
+    if (dist < bestDist) { bestDist = dist; bestX = x; }
+  }
+  return bestX;
+}
+// 雨の状況を見て、雨宿り・待機・耐える、のどれにするか決める
+function evaluateRain(d) {
+  if (d.cloud) { if (d.goal) { d.goal = null; d.speedMul = 1; } return; }
+  if (d.goal && d.goal.waiting) {
+    if (isRainedOn(d)) { d.goal = null; d.idle = 0; d.idleKind = null; } // 屋根がなくなった→探し直し
+    else if (!isRainNearby(d)) { // 雨が去った→通常に戻る
+      d.goal = null; d.idle = 0; d.idleKind = null;
+      d.think = 120 + Math.random() * 240;
+      return;
+    } else return; // まだ雨。屋根の下で待ち続ける
+  } else if (d.goal) {
+    // 移動中: 雨雲が遠くへ去ったら諦めて通常に戻る
+    const cloudNear = clouds.some(c => Math.abs(c.x - d.x) < 220 && c.y < d.y);
+    if (!cloudNear) { d.goal = null; d.speedMul = 1; }
+    return;
+  }
+  if (!isRainedOn(d)) return;
+  const target = findShelter(d);
+  if (target !== null) {
+    d.goal = { x: target, timer: 480, blocks: 0, waiting: false };
+    d.idle = 0; d.idleKind = null; d.pause = 0; d.speedMul = 1.45; // 小走りで急ぐ
+  } else if (d.idleKind !== 'endure') {
+    d.idle = 150; d.idleKind = 'endure'; d.pause = 0; // 屋根がなければ座って耐える
+  }
+}
+
+function updateDwarf(d) {
+  if (d.surprise > 0) d.surprise--;
+  d.anim++;
+  if (d.state === 'walk') {
+    // 雲に乗っている間は、雲の移動分だけ一緒に運ばれる
+    if (d.cloud) { d.x += d.cloud.dx; d.y += d.cloud.dy; }
+    // 雨チェック（30フレームごと）
+    if (--d.rainCheck <= 0) { d.rainCheck = 30; evaluateRain(d); }
+    // 雨宿りの目的地へ向かう
+    if (d.goal && !d.goal.waiting) {
+      const dx = d.goal.x - d.x;
+      if (Math.abs(dx) <= 6) {
+        d.goal.waiting = true;
+        d.idle = 999; d.idleKind = 'sit'; d.speedMul = 1;
+      } else {
+        d.dir = dx > 0 ? 1 : -1;
+        if (--d.goal.timer <= 0) { // たどり着けなければ諦めて耐える
+          d.goal = null; d.speedMul = 1; d.idle = 150; d.idleKind = 'endure'; d.pause = 0;
+        }
+      }
+    }
+    // 休憩中（伸び・見回し・座る・耐える）
+    if (d.idle > 0) {
+      // 足場が消えていたら休憩をやめて落ちる
+      if (!d.cloud) {
+        let under = false;
+        for (const s of segments) {
+          if (!isWalkable(s)) continue;
+          const sy = segYAt(s, d.x);
+          if (sy !== null && Math.abs(sy - d.y) <= 5) { under = true; break; }
+        }
+        if (!under) { startFall(d, 0); return; }
+      }
+      if (d.goal && d.goal.waiting) return; // 雨が止むまで屋根の下で待つ
+      d.idle--;
+      if (d.idle === 0) {
+        d.idleKind = null;
+        if (Math.random() < 0.35) d.dir *= -1; // 休憩明けに気が変わることもある
+      }
+      return;
+    }
+    // 進んだ先の足元にある地面を探す（段差9pxまで登り、13pxまで降りる）
+    if (d.x <= STAGE.l + 6 && d.dir < 0) d.dir = 1;
+    if (d.x >= STAGE.r - 6 && d.dir > 0) d.dir = -1;
+    const nx = d.x + d.dir * d.speed * d.speedMul;
+    let best = null, bestCloud = null, bestY = 0, bestScore = Infinity;
+    for (const s of segments) {
+      if (!isWalkable(s)) continue;
+      const sy = segYAt(s, nx);
+      if (sy === null) continue;
+      const dy = sy - d.y;
+      if (dy < -9 || dy > 13) continue;
+      // 手の届く範囲で一番「高い」地面を選ぶ（坂の登り口で床に負けないため）。
+      // ほぼ同点なら今いる足場を優先してガタつきを防ぐ
+      const score = dy + (s === d.seg ? -0.7 : 0);
+      if (score < bestScore) { best = s; bestCloud = null; bestY = sy; bestScore = score; }
+    }
+    // 雲の上面も足場の候補に入れる
+    for (const c of clouds) {
+      if (nx < c.x - c.w * 0.42 || nx > c.x + c.w * 0.42) continue;
+      const sy = cloudTopAt(c, nx);
+      const dy = sy - d.y;
+      if (dy < -9 || dy > 13) continue;
+      const score = dy + (c === d.cloud ? -0.7 : 0);
+      if (score < bestScore) { best = null; bestCloud = c; bestY = sy; bestScore = score; }
+    }
+    // 立ち止まり中（壁で折り返す前）: 時間いっぱい待ってから折り返す
+    if (d.pause > 0) {
+      d.pause--;
+      if (d.pause === 0) { d.dir *= -1; d.pauseKind = null; }
+      return;
+    }
+    // 気まぐれ: たまに休憩したり、速度や向きを変えたりする（雨宿り中はしない）
+    if (!d.goal && --d.think <= 0) {
+      d.think = 240 + Math.random() * 480;
+      const r = Math.random();
+      if (r < 0.45) {
+        d.idleKind = ['stretch', 'look', 'sit'][Math.floor(Math.random() * 3)];
+        // 座る休憩だけ少し長め（3〜7秒）。伸び・見回しは1.5〜4秒
+        d.idle = d.idleKind === 'sit' ? 180 + Math.random() * 240
+                                      : 90 + Math.random() * 150;
+        return;
+      }
+      d.speedMul = [0.55, 1.0, 1.0, 1.45][Math.floor(Math.random() * 4)];
+      if (Math.random() < 0.2) d.dir *= -1;
+    }
+    // 急な線（壁）が体の前にあったら行き止まり扱い
+    let blocked = false;
+    if (best || bestCloud) {
+      for (const s of segments) {
+        if (isWalkable(s)) continue;
+        if (distToSeg(nx + d.dir * 4, d.y - 12, s) < 7) { blocked = true; break; }
+      }
+    }
+    if (blocked) {
+      d.pause = 25; d.pauseKind = 'wall';
+      if (d.goal && !d.goal.waiting && ++d.goal.blocks >= 2) {
+        // 壁に阻まれ続けたら雨宿りを諦めて耐える
+        d.goal = null; d.speedMul = 1; d.idle = 150; d.idleKind = 'endure'; d.pause = 0;
+      }
+    } else if (best || bestCloud) {
+      d.phase += 0.18 * d.speed * d.speedMul;
+      d.x = nx; d.y = bestY; d.seg = best; d.cloud = bestCloud;
+    } else {
+      // 足元に今の足場が残っているなら行き止まり（橋や雲の端からジャンプ）。消えていたら落ちる
+      let under = !!d.cloud;
+      if (!under) {
+        for (const s of segments) {
+          if (!isWalkable(s)) continue;
+          const sy = segYAt(s, d.x);
+          if (sy !== null && Math.abs(sy - d.y) <= 5) { under = true; break; }
+        }
+      }
+      if (under) { startFall(d, d.dir * 2.4); d.vy = -6.0; } // 緩い線の先端＝橋の端からジャンプ
+      else startFall(d, d.dir * 1.0);
+    }
+  } else { // fall
+    d.vy = Math.min(d.vy + GRAV, MAXFALL);
+    const prevY = d.y;
+    d.x += d.vx; d.y += d.vy;
+    let landed = null, landY = Infinity;
+    for (const s of segments) {
+      if (!isWalkable(s)) continue;
+      const sy = segYAt(s, d.x);
+      if (sy === null) continue;
+      if (prevY <= sy + 1 && d.y >= sy && sy < landY + 40) { landed = s; landY = sy; }
+    }
+    // 雲の上面への着地（線より高い位置で受け止めたら雲が勝つ）
+    let landedCloud = null;
+    if (d.vy >= 0) {
+      for (const c of clouds) {
+        if (d.x < c.x - c.w * 0.42 || d.x > c.x + c.w * 0.42) continue;
+        const sy = cloudTopAt(c, d.x);
+        if (prevY <= sy + 1 && d.y >= sy && sy < landY) { landedCloud = c; landY = sy; }
+      }
+    }
+    if (landedCloud) {
+      d.y = landY; d.cloud = landedCloud; d.seg = null;
+      d.vx = 0; d.vy = 0; d.state = 'walk';
+    } else if (landed && d.vy >= 0) {
+      d.y = landY; d.seg = landed; d.cloud = null;
+      d.t = Math.abs(landed.dx) > 0.001 ? (d.x - landed.x1) / landed.dx : 0;
+      d.vx = 0; d.vy = 0; d.state = 'walk';
+    } else if (d.y > STAGE.b + 30) {
+      d.y = STAGE.b; d.state = 'walk'; d.seg = segments[0]; d.cloud = null; d.vy = 0; d.vx = 0;
+    }
+    if (d.x < STAGE.l + 2) { d.x = STAGE.l + 2; d.vx = Math.abs(d.vx); d.dir = 1; }
+    if (d.x > STAGE.r - 2) { d.x = STAGE.r - 2; d.vx = -Math.abs(d.vx); d.dir = -1; }
+  }
+}
+
+function drawDwarf(d) {
+  const x = d.x, y = d.y;
+  const walking = d.state === 'walk' && !(d.pause > 0) && !(d.idle > 0);
+  const swing = walking ? Math.sin(d.phase) * 5 : 0;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#444'; ctx.lineWidth = 2.6;
+
+  if (d.idle > 0) {
+    // 休憩ポーズ（伸び・見回し・座る）
+    let headX = x, headY = y - 26, bodyY = y - 21;
+    ctx.beginPath();
+    if (d.idleKind === 'endure') {
+      // 雨に耐える: しゃがんで頭を抱える
+      headY = y - 21; bodyY = y - 16;
+      ctx.moveTo(x, y - 6); ctx.lineTo(x - 5, y);
+      ctx.moveTo(x, y - 6); ctx.lineTo(x + 5, y);
+      ctx.moveTo(x - 4, y - 12); ctx.lineTo(x - 2, y - 26);
+      ctx.moveTo(x + 4, y - 12); ctx.lineTo(x + 2, y - 26);
+    } else if (d.idleKind === 'sit') {
+      headY = y - 19; bodyY = y - 14;
+      ctx.moveTo(x, y - 4); ctx.lineTo(x - 7, y);       // 脚を前に投げ出して座る
+      ctx.moveTo(x, y - 4); ctx.lineTo(x + 7, y);
+      ctx.moveTo(x - 4, y - 10); ctx.lineTo(x - 8, y - 1); // 腕は地面について支える
+      ctx.moveTo(x + 4, y - 10); ctx.lineTo(x + 8, y - 1);
+    } else if (d.idleKind === 'stretch') {
+      const lift = Math.sin(d.anim * 0.06) * 1.5;
+      headY = y - 27 + lift * 0.4; bodyY = y - 22 + lift * 0.4;
+      ctx.moveTo(x, y - 10); ctx.lineTo(x - 3.5, y);
+      ctx.moveTo(x, y - 10); ctx.lineTo(x + 3.5, y);
+      ctx.moveTo(x - 4, y - 17); ctx.lineTo(x - 9, y - 27 + lift); // 両腕を上げて伸び
+      ctx.moveTo(x + 4, y - 17); ctx.lineTo(x + 9, y - 27 + lift);
+    } else { // look: きょろきょろ見回す
+      headX = x + Math.sin(d.anim * 0.045) * 2.5;
+      ctx.moveTo(x, y - 10); ctx.lineTo(x - 3, y);
+      ctx.moveTo(x, y - 10); ctx.lineTo(x + 3, y);
+      ctx.moveTo(x - 4, y - 16); ctx.lineTo(x - 6, y - 8);
+      ctx.moveTo(x + 4, y - 16); ctx.lineTo(x + 6, y - 8);
+    }
+    ctx.stroke();
+    ctx.fillStyle = d.color;
+    ctx.beginPath(); ctx.roundRect(x - 5.5, bodyY, 11, 12, 4); ctx.fill();
+    ctx.fillStyle = '#ffe0bd';
+    ctx.beginPath(); ctx.arc(headX, headY, 6, 0, 6.29); ctx.fill();
+    ctx.fillStyle = d.color;
+    ctx.beginPath(); ctx.arc(headX, headY - 2, 6, 3.14, 6.29); ctx.fill();
+    return;
+  }
+
+  // 脚
+  ctx.beginPath();
+  ctx.moveTo(x, y - 10); ctx.lineTo(x - 3 + swing, y);
+  ctx.moveTo(x, y - 10); ctx.lineTo(x + 3 - swing, y);
+  ctx.stroke();
+  // 腕（落下中はバンザイ）
+  ctx.beginPath();
+  if (d.state === 'fall' && d.vy > 2) {
+    ctx.moveTo(x - 4, y - 16); ctx.lineTo(x - 8, y - 24);
+    ctx.moveTo(x + 4, y - 16); ctx.lineTo(x + 8, y - 24);
+  } else {
+    const as = walking ? Math.sin(d.phase) * 3 : 0;
+    ctx.moveTo(x - 4, y - 16); ctx.lineTo(x - 6, y - 8 + as);
+    ctx.moveTo(x + 4, y - 16); ctx.lineTo(x + 6, y - 8 - as);
+  }
+  ctx.stroke();
+  // 体
+  ctx.fillStyle = d.color;
+  ctx.beginPath(); ctx.roundRect(x - 5.5, y - 21, 11, 12, 4); ctx.fill();
+  // 頭
+  ctx.fillStyle = '#ffe0bd';
+  ctx.beginPath(); ctx.arc(x, y - 26, 6, 0, 6.29); ctx.fill();
+  // 帽子
+  ctx.fillStyle = d.color;
+  ctx.beginPath(); ctx.arc(x, y - 28, 6, 3.14, 6.29); ctx.fill();
+  // 驚きマーク
+  if (d.surprise > 0) {
+    ctx.fillStyle = '#e07b39';
+    ctx.font = 'bold 16px sans-serif';
+    ctx.fillText('!', x + 8, y - 30);
+  }
+}
+
+// ===== 描画入力 =====
+let drawing = false, drawPts = [], downInfo = null;
+
+function ptr(e) {
+  const r = cv.getBoundingClientRect();
+  const x = e.clientX - r.left, y = e.clientY - r.top;
+  // 描画位置はステージの内側に収める（画面端の誤タップ防止）
+  return {
+    x: Math.max(STAGE.l, Math.min(STAGE.r, x)),
+    y: Math.max(STAGE.t, Math.min(STAGE.b, y))
+  };
+}
+cv.addEventListener('pointerdown', e => {
+  const p = ptr(e);
+  downInfo = { x: p.x, y: p.y, time: performance.now() };
+  if (mode === 'pen' || mode === 'cloud' || mode === 'seed') { drawing = true; drawPts = [p]; }
+  else if (mode === 'erase') { drawing = true; eraseAt(p); }
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', e => {
+  if (!drawing) return;
+  const p = ptr(e);
+  if (mode === 'pen' || mode === 'cloud') {
+    const last = drawPts[drawPts.length - 1];
+    if (Math.hypot(p.x - last.x, p.y - last.y) > 5) drawPts.push(p);
+  } else if (mode === 'erase') eraseAt(p);
+});
+cv.addEventListener('pointerup', e => {
+  const p = ptr(e);
+  const wasDrawing = drawing; drawing = false;
+  // タップ判定: こびとを跳ねさせる
+  if (downInfo && performance.now() - downInfo.time < 260 &&
+      Math.hypot(p.x - downInfo.x, p.y - downInfo.y) < 7) {
+    for (const d of dwarves) {
+      if (Math.hypot(d.x - p.x, (d.y - 14) - p.y) < 34) {
+        if (d.state === 'walk') { startFall(d, 0); d.vy = -7.5; d.surprise = 40; }
+        return;
+      }
+    }
+  }
+  if (wasDrawing && mode === 'pen' && drawPts.length > 1) {
+    for (let i = 0; i < drawPts.length - 1; i++) {
+      const a = drawPts[i], b = drawPts[i + 1];
+      if (Math.hypot(b.x - a.x, b.y - a.y) >= 4) segments.push(makeSeg(a.x, a.y, b.x, b.y));
+    }
+    userDrew = true;
+  }
+  if (wasDrawing && mode === 'cloud' && drawPts.length >= 1) makeCloud(drawPts);
+  if (wasDrawing && mode === 'seed') sowSeed(p);
+  drawPts = [];
+});
+function eraseAt(p) {
+  segments = segments.filter((s, i) => {
+    if (i === 0) return true; // 床は消せない
+    const mx = (s.x1 + s.x2) / 2, my = (s.y1 + s.y2) / 2;
+    const dEnd = Math.min(Math.hypot(s.x1 - p.x, s.y1 - p.y), Math.hypot(s.x2 - p.x, s.y2 - p.y), Math.hypot(mx - p.x, my - p.y));
+    return dEnd > 20;
+  });
+  for (const c of [...clouds]) { // 雲も消せる（乗っていた小人は落ちる）
+    if (Math.hypot(c.x - p.x, c.y - p.y) < c.w * 0.45) removeCloud(c);
+  }
+  plants = plants.filter(pl => Math.hypot(pl.x - p.x, (pl.y - 10) - p.y) > 22);
+  for (const pl of plants) { // 足場の線が消えた植物は落ちる
+    if (pl.seg && !segments.includes(pl.seg)) { pl.falling = true; pl.vy = 0; pl.seg = null; }
+  }
+}
+
+// ===== パレット（道具の切り替え） =====
+// 道具が増えたら、ここにボタンと説明を足すだけでいい
+const TOOLS = {
+  pen:   { btn: document.getElementById('btnPen'),   hint: '線：指で引くと足場になるよ。こびとをタップすると跳ねるよ。' },
+  cloud: { btn: document.getElementById('btnCloud'), hint: '雲：円を描くと雲ができて雨が降るよ。雲の上には乗れるよ。' },
+  seed:  { btn: document.getElementById('btnSeed'),  hint: '種：タップした場所に種をまくよ。雲の雨が当たると育つよ。' },
+  erase: { btn: document.getElementById('btnErase'), hint: '消しゴム：線や雲や植物をなでると消えるよ（床は消えないよ）。' }
+};
+const hintEl = document.getElementById('hint');
+function setMode(m) {
+  mode = m;
+  for (const key in TOOLS) TOOLS[key].btn.classList.toggle('on', key === m);
+  hintEl.textContent = TOOLS[m].hint;
+}
+for (const key in TOOLS) TOOLS[key].btn.onclick = () => setMode(key);
+document.getElementById('btnAdd').onclick = () => { if (dwarves.length < 14) spawnDwarf(); };
+document.getElementById('btnReset').onclick = () => { starterTerrain(); dwarves = []; clouds = []; rain = []; plants = []; for (let i = 0; i < 4; i++) spawnDwarf(); userDrew = false; };
+
+// ===== 画面サイズ =====
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  computeStage();
+  if (segments.length) {
+    if (!userDrew) {
+      starterTerrain();
+    } else {
+      segments[0] = makeSeg(STAGE.l, STAGE.b, STAGE.r, STAGE.b);
+      for (const d of dwarves) {
+        d.x = Math.max(STAGE.l + 4, Math.min(STAGE.r - 4, d.x));
+        if (d.y > STAGE.b) { d.y = STAGE.b; d.state = 'walk'; d.seg = segments[0]; d.cloud = null; d.vy = 0; }
+      }
+      for (const c of clouds) {
+        c.x = Math.max(STAGE.l + c.w * 0.42, Math.min(STAGE.r - c.w * 0.42, c.x));
+        c.baseY = Math.max(STAGE.t + 34, Math.min(STAGE.b - 70, c.baseY));
+      }
+    }
+  }
+}
+window.addEventListener('resize', resize);
+
+// ===== メインループ =====
+function frame() {
+  ctx.clearRect(0, 0, W, H);
+  // ステージ（遊べる範囲）の枠と地色
+  ctx.fillStyle = '#fffaf0';
+  ctx.beginPath(); ctx.roundRect(STAGE.l, STAGE.t, STAGE.r - STAGE.l, STAGE.b - STAGE.t, 12); ctx.fill();
+  ctx.strokeStyle = '#d8c9a3'; ctx.lineWidth = 2; ctx.stroke();
+  // 地形
+  ctx.strokeStyle = '#8a6d3b'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  for (const s of segments) {
+    ctx.beginPath(); ctx.moveTo(s.x1, s.y1); ctx.lineTo(s.x2, s.y2); ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 2;
+  for (const s of segments) {
+    ctx.beginPath(); ctx.moveTo(s.x1, s.y1 - 2); ctx.lineTo(s.x2, s.y2 - 2); ctx.stroke();
+  }
+  // 雲と雨
+  updateClouds();
+  ctx.strokeStyle = 'rgba(70,130,200,.55)'; ctx.lineWidth = 2; ctx.lineCap = 'round';
+  ctx.beginPath();
+  for (const r of rain) { ctx.moveTo(r.x, r.y); ctx.lineTo(r.x - r.vx * 1.6, r.y - r.vy * 1.6); }
+  ctx.stroke();
+  for (const c of clouds) drawCloud(c);
+  // 植物
+  updatePlants();
+  for (const p of plants) drawPlant(p);
+  // 描画中のプレビュー
+  if (drawing && (mode === 'pen' || mode === 'cloud') && drawPts.length > 1) {
+    ctx.strokeStyle = mode === 'pen' ? 'rgba(224,123,57,.6)' : 'rgba(90,150,210,.65)';
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(drawPts[0].x, drawPts[0].y);
+    for (const p of drawPts) ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+  }
+  for (const d of dwarves) { updateDwarf(d); drawDwarf(d); }
+  requestAnimationFrame(frame);
+}
+
+resize();
+starterTerrain();
+for (let i = 0; i < 4; i++) spawnDwarf();
+frame();
+</script>
+</body>
+</html>
