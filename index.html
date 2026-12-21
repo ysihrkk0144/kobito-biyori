@@ -36,6 +36,7 @@
     <button id="btnPen" class="tool on"><span class="ic">✏️</span>線</button>
     <button id="btnCloud" class="tool"><span class="ic">☁️</span>雲</button>
     <button id="btnSeed" class="tool"><span class="ic">🌱</span>種</button>
+    <button id="btnTramp" class="tool"><span class="ic">🌀</span>バネ</button>
     <button id="btnErase" class="tool"><span class="ic">🧽</span>消しゴム</button>
   </div>
   <div class="utils">
@@ -61,9 +62,9 @@ let userDrew = false;
 
 // 遊べる範囲（ステージ）: 画面の端から少し内側に取る。下はスマホの戻る/ホーム操作と被らないよう広め
 let STAGE = { l: 14, t: 70, r: 400, b: 700 };
-// APK（WebView）やホーム画面追加時はブラウザのUIがないので下余白を詰める。
+// APK（file:で読み込まれる）やホーム画面追加時はブラウザのUIがないので下余白を詰める。
 // ブラウザ版は戻る・ホームボタンの誤タップ防止で110px空ける
-const IS_APP = /; wv\)/.test(navigator.userAgent) ||
+const IS_APP = location.protocol === 'file:' ||
   !!(window.matchMedia && matchMedia('(display-mode: standalone)').matches);
 const MARGIN_SIDE = 14, MARGIN_BOTTOM = IS_APP ? 24 : 110, MARGIN_TOP_EXTRA = 10;
 function computeStage() {
@@ -76,12 +77,12 @@ function computeStage() {
 
 const GRAV = 0.45, MAXFALL = 12, WALKABLE = 1.0; // 約57度まで登れる
 
-function makeSeg(x1, y1, x2, y2) {
+function makeSeg(x1, y1, x2, y2, type) {
   const dx = x2 - x1, dy = y2 - y1;
-  return { x1, y1, x2, y2, dx, dy, len: Math.hypot(dx, dy) };
+  return { x1, y1, x2, y2, dx, dy, len: Math.hypot(dx, dy), type: type || 'ground', squash: 0 };
 }
 function slopeAngle(s) { return Math.atan2(Math.abs(s.dy), Math.abs(s.dx)); }
-function isWalkable(s) { return slopeAngle(s) <= WALKABLE && s.len > 2; }
+function isWalkable(s) { return s.type !== 'tramp' && slopeAngle(s) <= WALKABLE && s.len > 2; }
 function segYAt(s, x) {
   if (Math.abs(s.dx) < 0.001) return null;
   const t = (x - s.x1) / s.dx;
@@ -116,7 +117,8 @@ function spawnDwarf(x) {
     speedMul: 1,                      // 速度の気まぐれ倍率
     anim: Math.random() * 100,        // ポーズ用のアニメーション時計
     goal: null,                       // 雨宿りの目的地 {x,timer,blocks,waiting}
-    rainCheck: Math.random() * 30     // 雨チェックの間隔タイマー
+    rainCheck: Math.random() * 30,    // 雨チェックの間隔タイマー
+    reactCd: 0                        // 反応（花見・会釈）のクールダウン
   });
   const d = dwarves[dwarves.length - 1];
   d.t = (d.x - d.seg.x1) / (d.seg.dx || 1);
@@ -174,10 +176,66 @@ function makeCloud(pts) {
     phase: Math.random() * 6.28, t: 0, dx: 0, dy: 0
   });
 }
+// ===== 昼夜サイクル =====
+// phase: 0=朝焼け 0.25=昼 0.5=夕焼け 0.75=真夜中。1周3分
+const dayClock = { phase: 0.12 };
+function sunHeight() { return Math.sin(dayClock.phase * Math.PI * 2); }
+function darkness() {
+  return Math.max(0, Math.min(0.85, -sunHeight() * 1.5 + 0.12));
+}
+function dayLabel() {
+  const p = dayClock.phase;
+  if (p < 0.08 || p > 0.92) return '🌅 朝';
+  if (p < 0.42) return '☀️ 昼';
+  if (p < 0.58) return '🌇 夕';
+  return '🌙 夜';
+}
+const STARS = Array.from({ length: 60 }, () => ({
+  x: Math.random(), y: Math.random() * 0.55, r: 0.8 + Math.random() * 1.4,
+  tw: Math.random() * 6.28
+}));
+
+// ===== 天気システム =====
+// 晴れ・曇り・雨・風がゆっくり移り変わる。intensity は移り変わりの滑らかさ
+const weather = { kind: 'sunny', timer: 1800, windDir: 1, intensity: 0 };
+const WEATHER_LABEL = { sunny: '☀️ 晴れ', cloudy: '☁️ 曇り', rain: '🌧️ 雨', wind: '💨 風' };
+function windX() {
+  if (weather.kind === 'wind') return weather.windDir * weather.intensity;
+  if (weather.kind === 'rain') return weather.windDir * 0.3 * weather.intensity;
+  return 0;
+}
+function updateWeather() {
+  dayClock.phase = (dayClock.phase + 1 / (60 * 180)) % 1;
+  weather.intensity = Math.min(1, weather.intensity + 0.004);
+  if (--weather.timer > 0) return;
+  const kinds = ['sunny', 'sunny', 'cloudy', 'cloudy', 'rain', 'wind'];
+  let next = weather.kind;
+  while (next === weather.kind) next = kinds[Math.floor(Math.random() * kinds.length)];
+  weather.kind = next;
+  weather.timer = 1500 + Math.random() * 1200; // 25〜45秒
+  weather.windDir = Math.random() < 0.5 ? -1 : 1;
+  weather.intensity = 0;
+  // 天気の雨: ステージ全体に降らせる（植物も育つ）
+  if (weather.kind === 'rain') weather.rainAcc = 0;
+}
+function spawnWeatherRain() {
+  if (weather.kind !== 'rain') return;
+  weather.rainAcc = (weather.rainAcc || 0) + weather.intensity * 1.6;
+  while (weather.rainAcc >= 1 && rain.length < 600) {
+    weather.rainAcc -= 1;
+    rain.push({
+      x: STAGE.l + Math.random() * (STAGE.r - STAGE.l),
+      y: STAGE.t + Math.random() * 30,
+      vx: -0.5 + windX() * 2.2, vy: 6 + Math.random() * 2.5
+    });
+  }
+}
+
 function updateClouds() {
+  spawnWeatherRain();
   for (const c of clouds) {
     const px = c.x, py = c.y;
-    c.x += c.vx;
+    c.x += c.vx + windX() * 0.9; // 風の日は雲が流される
     const half = c.w * 0.42;
     if (c.x < STAGE.l + half) { c.x = STAGE.l + half; c.vx = Math.abs(c.vx); }
     if (c.x > STAGE.r - half) { c.x = STAGE.r - half; c.vx = -Math.abs(c.vx); }
@@ -188,7 +246,7 @@ function updateClouds() {
       rain.push({
         x: c.x + (Math.random() - 0.5) * c.w * 0.8,
         y: c.y + c.w * 0.20,
-        vx: -0.5, vy: 5.5 + Math.random() * 2.5
+        vx: -0.5 + windX() * 2.2, vy: 5.5 + Math.random() * 2.5
       });
     }
   }
@@ -288,7 +346,12 @@ function drawPlant(p) {
   ctx.fillStyle = '#57b47e';
   if (g >= 0.25) drawLeaf(p.x + sway * 0.3, p.y - h * 0.45, -1);
   if (g >= 0.45) drawLeaf(p.x + sway * 0.5, p.y - h * 0.65, 1);
-  if (g >= 0.9) { // 花
+  if (g >= 0.9) { // 花（夜はほんのり光る）
+    const dk = darkness();
+    if (dk > 0.3) {
+      ctx.fillStyle = `rgba(255,230,160,${(dk - 0.3) * 0.35})`;
+      ctx.beginPath(); ctx.arc(topX, topY, 15, 0, 6.29); ctx.fill();
+    }
     ctx.fillStyle = p.color;
     for (let i = 0; i < 6; i++) {
       const a = i / 6 * 6.283 + p.phase;
@@ -306,12 +369,23 @@ function drawPlant(p) {
 // 今、雨に当たっているか（屋根＝頭上の緩い線があれば当たらない）
 function isRainedOn(d) {
   if (d.cloud) return false;
+  // 天気の雨: 頭上に屋根がなければ濡れる
+  if (weather.kind === 'rain' && weather.intensity > 0.3) {
+    let roof = false;
+    for (const s of segments) {
+      if (s.type === 'tramp') continue;
+      const sy = segYAt(s, d.x);
+      if (sy !== null && sy < d.y - 34) { roof = true; break; }
+    }
+    if (!roof) return true;
+  }
   for (const c of clouds) {
     if (Math.abs(d.x - c.x) > c.w * 0.42) continue;
     const srcY = c.y + c.w * 0.20;
     if (srcY > d.y - 34) continue; // 雲が頭より下なら雨は当たらない
     let roof = false;
     for (const s of segments) {
+      if (s.type === 'tramp') continue; // バネは屋根にならない
       const sy = segYAt(s, d.x);
       if (sy !== null && sy > srcY && sy < d.y - 34) { roof = true; break; }
     }
@@ -321,6 +395,7 @@ function isRainedOn(d) {
 }
 // 近くで雨が降っているか（屋根の下で待つかどうかの判定用）
 function isRainNearby(d) {
+  if (weather.kind === 'rain' && weather.intensity > 0.3) return true;
   for (const c of clouds) {
     if (Math.abs(d.x - c.x) <= c.w * 0.42 && c.y + c.w * 0.2 < d.y - 34) return true;
   }
@@ -343,6 +418,7 @@ function findShelter(d) {
     // 急な線でも屋根として数える（「へ」の字型の屋根もOK）
     let roofL = false, roofR = false;
     for (const s of segments) {
+      if (s.type === 'tramp') continue;
       const syL = segYAt(s, x - 8), syR = segYAt(s, x + 8);
       if (syL !== null && syL < groundY - 36) roofL = true;
       if (syR !== null && syR < groundY - 36) roofR = true;
@@ -380,10 +456,26 @@ function evaluateRain(d) {
   }
 }
 
+// バネ線に触れたら跳ねる。power は跳ね上げの強さ
+function bounceOnTramp(d, s, power) {
+  s.squash = 8;
+  startFall(d, d.dir * 2.0);
+  d.vy = -power;
+  d.surprise = 25;
+}
+
 function updateDwarf(d) {
   if (d.surprise > 0) d.surprise--;
   d.anim++;
   if (d.state === 'walk') {
+    // バネ線を踏んだら跳ねる（休憩中・雨宿り待機中は踏まない）
+    if (d.idle === 0 && !d.cloud) {
+      for (const s of segments) {
+        if (s.type !== 'tramp') continue;
+        const sy = segYAt(s, d.x);
+        if (sy !== null && Math.abs(sy - d.y) <= 7) { bounceOnTramp(d, s, 10.5); return; }
+      }
+    }
     // 雲に乗っている間は、雲の移動分だけ一緒に運ばれる
     if (d.cloud) { d.x += d.cloud.dx; d.y += d.cloud.dy; }
     // 雨チェック（30フレームごと）
@@ -414,17 +506,22 @@ function updateDwarf(d) {
         if (!under) { startFall(d, 0); return; }
       }
       if (d.goal && d.goal.waiting) return; // 雨が止むまで屋根の下で待つ
+      // 朝になったら目覚める
+      if (d.idleKind === 'sleep' && darkness() < 0.25) d.idle = Math.min(d.idle, 30);
       d.idle--;
       if (d.idle === 0) {
+        const kind = d.idleKind;
         d.idleKind = null;
-        if (Math.random() < 0.35) d.dir *= -1; // 休憩明けに気が変わることもある
+        // 休憩明けに気が変わることもある（花見・会釈の後はそのまま進む）
+        if (kind !== 'gaze' && kind !== 'greet' && Math.random() < 0.35) d.dir *= -1;
       }
       return;
     }
     // 進んだ先の足元にある地面を探す（段差9pxまで登り、13pxまで降りる）
     if (d.x <= STAGE.l + 6 && d.dir < 0) d.dir = 1;
     if (d.x >= STAGE.r - 6 && d.dir > 0) d.dir = -1;
-    const nx = d.x + d.dir * d.speed * d.speedMul;
+    // 風の日は、風向きに歩くと速く、逆らうと遅くなる
+    const nx = d.x + d.dir * d.speed * d.speedMul + windX() * 0.35;
     let best = null, bestCloud = null, bestY = 0, bestScore = Infinity;
     for (const s of segments) {
       if (!isWalkable(s)) continue;
@@ -452,14 +549,47 @@ function updateDwarf(d) {
       if (d.pause === 0) { d.dir *= -1; d.pauseKind = null; }
       return;
     }
+    // 反応（第3段階）: すれ違いの会釈と、花を眺める（雨宿り中はしない）
+    if (d.reactCd > 0) d.reactCd--;
+    if (!d.goal && d.reactCd <= 0) {
+      // 会釈: 向かい合って近づいた小人同士、立ち止まってお辞儀する
+      for (const o of dwarves) {
+        if (o === d || o.state !== 'walk' || o.idle > 0 || o.goal) continue;
+        const dx = o.x - d.x;
+        if (Math.abs(dx) >= 10 && Math.abs(dx) <= 20 && Math.abs(o.y - d.y) < 12 && o.dir !== d.dir) {
+          d.dir = dx > 0 ? 1 : -1; o.dir = -d.dir;
+          d.idle = 50; d.idleKind = 'greet'; d.reactCd = 600;
+          o.idle = 50; o.idleKind = 'greet'; o.reactCd = 600;
+          return;
+        }
+      }
+      // 花見: 咲いた花の近くを通ると、たまに立ち止まって眺める
+      for (const p of plants) {
+        if (p.growth < 0.9) continue;
+        if (Math.abs(p.x - d.x) <= 24 && Math.abs(p.y - d.y) <= 30 && Math.random() < 0.02) {
+          d.dir = p.x >= d.x ? 1 : -1;
+          d.idle = 150 + Math.random() * 120; d.idleKind = 'gaze'; d.reactCd = 900;
+          return;
+        }
+      }
+    }
     // 気まぐれ: たまに休憩したり、速度や向きを変えたりする（雨宿り中はしない）
     if (!d.goal && --d.think <= 0) {
       d.think = 240 + Math.random() * 480;
       const r = Math.random();
+      // 夜は眠くなる（朝になると目覚める）
+      if (darkness() > 0.5 && r < 0.65) {
+        d.idleKind = 'sleep';
+        d.idle = 900 + Math.random() * 900;
+        return;
+      }
       if (r < 0.45) {
-        d.idleKind = ['stretch', 'look', 'sit'][Math.floor(Math.random() * 3)];
-        // 座る休憩だけ少し長め（3〜7秒）。伸び・見回しは1.5〜4秒
-        d.idle = d.idleKind === 'sit' ? 180 + Math.random() * 240
+        // 雲の上では座って景色を見ることが多い
+        d.idleKind = d.cloud
+          ? (Math.random() < 0.7 ? 'sit' : 'look')
+          : ['stretch', 'look', 'sit'][Math.floor(Math.random() * 3)];
+        // 座る休憩だけ少し長め（3〜7秒、雲の上は4〜8秒）。伸び・見回しは1.5〜4秒
+        d.idle = d.idleKind === 'sit' ? (d.cloud ? 240 : 180) + Math.random() * 240
                                       : 90 + Math.random() * 150;
         return;
       }
@@ -497,9 +627,24 @@ function updateDwarf(d) {
       else startFall(d, d.dir * 1.0);
     }
   } else { // fall
+    d.vx += windX() * 0.03; // 風に流される
     d.vy = Math.min(d.vy + GRAV, MAXFALL);
     const prevY = d.y;
     d.x += d.vx; d.y += d.vy;
+    // バネ線に落ちたら、落下の勢いに応じて跳ね返る
+    if (d.vy > 0) {
+      for (const s of segments) {
+        if (s.type !== 'tramp') continue;
+        const sy = segYAt(s, d.x);
+        if (sy !== null && prevY <= sy + 1 && d.y >= sy) {
+          const power = Math.min(14, Math.max(9.5, d.vy * 1.1));
+          d.y = sy;
+          bounceOnTramp(d, s, power);
+          if (Math.abs(d.vx) < 0.8) d.vx = d.dir * 1.6;
+          return;
+        }
+      }
+    }
     let landed = null, landY = Infinity;
     for (const s of segments) {
       if (!isWalkable(s)) continue;
@@ -531,90 +676,142 @@ function updateDwarf(d) {
   }
 }
 
+// 小人の頭（顔つき）: 表情は normal / happy / endure / surprise
+function drawHead(d, hx, hy, expr) {
+  // 顔
+  ctx.fillStyle = '#ffe3c2';
+  ctx.beginPath(); ctx.arc(hx, hy, 8, 0, 6.29); ctx.fill();
+  // ほっぺ
+  ctx.fillStyle = 'rgba(255,150,150,0.55)';
+  ctx.beginPath(); ctx.arc(hx - 5, hy + 2.5, 2.2, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.arc(hx + 5, hy + 2.5, 2.2, 0, 6.29); ctx.fill();
+  // 目（たまに瞬きする）
+  const blink = ((d.anim + Math.floor(d.phase * 40)) % 260) < 7;
+  ctx.strokeStyle = '#3a2e28'; ctx.lineWidth = 1.6; ctx.lineCap = 'round';
+  ctx.fillStyle = '#3a2e28';
+  for (const s of [-1, 1]) {
+    const ex = hx + s * 3.2, ey = hy + 0.5;
+    if (expr === 'happy') {
+      // にっこり目（弧）
+      ctx.beginPath(); ctx.arc(ex, ey + 1, 1.8, Math.PI * 1.1, Math.PI * 1.9); ctx.stroke();
+    } else if (expr === 'endure') {
+      // ぎゅっと目をつぶる（><）
+      ctx.beginPath();
+      ctx.moveTo(ex - s * 1.6, ey - 1.6); ctx.lineTo(ex + s * 1.2, ey);
+      ctx.lineTo(ex - s * 1.6, ey + 1.6); ctx.stroke();
+    } else if (blink) {
+      ctx.beginPath(); ctx.moveTo(ex - 1.6, ey); ctx.lineTo(ex + 1.6, ey); ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(ex, ey, expr === 'surprise' ? 1.9 : 1.55, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(ex + 0.55, ey - 0.55, 0.55, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#3a2e28';
+    }
+  }
+  // 口
+  ctx.strokeStyle = '#b06a4a'; ctx.lineWidth = 1.4;
+  if (expr === 'surprise') {
+    ctx.fillStyle = '#b06a4a';
+    ctx.beginPath(); ctx.arc(hx, hy + 4.2, 1.7, 0, 6.29); ctx.fill();
+  } else if (expr === 'endure') {
+    ctx.beginPath(); ctx.arc(hx, hy + 6.2, 2, Math.PI * 1.15, Math.PI * 1.85); ctx.stroke();
+  } else {
+    ctx.beginPath(); ctx.arc(hx, hy + 2.8, 2.4, Math.PI * 0.15, Math.PI * 0.85); ctx.stroke();
+  }
+  // 帽子（ぽんぽん付き）
+  ctx.fillStyle = d.color;
+  ctx.beginPath(); ctx.arc(hx, hy - 2.5, 8.2, Math.PI, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.roundRect(hx - 8.6, hy - 4.2, 17.2, 3.4, 1.7); ctx.fill();
+  ctx.fillStyle = '#fff7ea';
+  ctx.beginPath(); ctx.arc(hx + 5.5, hy - 9.5, 2.6, 0, 6.29); ctx.fill();
+}
+
 function drawDwarf(d) {
   const x = d.x, y = d.y;
   const walking = d.state === 'walk' && !(d.pause > 0) && !(d.idle > 0);
-  const swing = walking ? Math.sin(d.phase) * 5 : 0;
+  const swing = walking ? Math.sin(d.phase) * 4.5 : 0;
+  const bob = walking ? Math.abs(Math.sin(d.phase)) * 1.6 : 0;
   ctx.lineCap = 'round';
-  ctx.strokeStyle = '#444'; ctx.lineWidth = 2.6;
+  ctx.strokeStyle = '#5a4a42'; ctx.lineWidth = 3;
 
+  // ポーズごとの頭・体の位置と手足の線
+  let headX = x, headY = y - 27 - bob, bodyY = y - 20 - bob;
+  let expr = d.surprise > 0 ? 'surprise' : 'normal';
+  const limbs = [];
   if (d.idle > 0) {
-    // 休憩ポーズ（伸び・見回し・座る）
-    let headX = x, headY = y - 26, bodyY = y - 21;
-    ctx.beginPath();
     if (d.idleKind === 'endure') {
-      // 雨に耐える: しゃがんで頭を抱える
-      headY = y - 21; bodyY = y - 16;
-      ctx.moveTo(x, y - 6); ctx.lineTo(x - 5, y);
-      ctx.moveTo(x, y - 6); ctx.lineTo(x + 5, y);
-      ctx.moveTo(x - 4, y - 12); ctx.lineTo(x - 2, y - 26);
-      ctx.moveTo(x + 4, y - 12); ctx.lineTo(x + 2, y - 26);
-    } else if (d.idleKind === 'sit') {
-      headY = y - 19; bodyY = y - 14;
-      ctx.moveTo(x, y - 4); ctx.lineTo(x - 7, y);       // 脚を前に投げ出して座る
-      ctx.moveTo(x, y - 4); ctx.lineTo(x + 7, y);
-      ctx.moveTo(x - 4, y - 10); ctx.lineTo(x - 8, y - 1); // 腕は地面について支える
-      ctx.moveTo(x + 4, y - 10); ctx.lineTo(x + 8, y - 1);
+      headY = y - 21; bodyY = y - 15; expr = 'endure';
+      limbs.push([x, y - 5, x - 5, y], [x, y - 5, x + 5, y],
+                 [x - 4.5, y - 11, x - 2.5, y - 27], [x + 4.5, y - 11, x + 2.5, y - 27]);
+    } else if (d.idleKind === 'sit' || d.idleKind === 'sleep') {
+      headY = y - 20; bodyY = y - 14;
+      if (d.idleKind === 'sleep') { expr = 'happy'; headX = x + Math.sin(d.anim * 0.02) * 1.2; }
+      limbs.push([x, y - 3, x - 7.5, y - 0.5], [x, y - 3, x + 7.5, y - 0.5],
+                 [x - 4.5, y - 9, x - 8.5, y - 1], [x + 4.5, y - 9, x + 8.5, y - 1]);
     } else if (d.idleKind === 'stretch') {
       const lift = Math.sin(d.anim * 0.06) * 1.5;
-      headY = y - 27 + lift * 0.4; bodyY = y - 22 + lift * 0.4;
-      ctx.moveTo(x, y - 10); ctx.lineTo(x - 3.5, y);
-      ctx.moveTo(x, y - 10); ctx.lineTo(x + 3.5, y);
-      ctx.moveTo(x - 4, y - 17); ctx.lineTo(x - 9, y - 27 + lift); // 両腕を上げて伸び
-      ctx.moveTo(x + 4, y - 17); ctx.lineTo(x + 9, y - 27 + lift);
+      headY = y - 28 + lift * 0.4; bodyY = y - 21 + lift * 0.4; expr = 'happy';
+      limbs.push([x, y - 9, x - 3.5, y], [x, y - 9, x + 3.5, y],
+                 [x - 4.5, y - 16, x - 9.5, y - 27 + lift], [x + 4.5, y - 16, x + 9.5, y - 27 + lift]);
+    } else if (d.idleKind === 'gaze') {
+      headX = x + d.dir * 2.5;
+      headY = y - 25 + Math.sin(d.anim * 0.03) * 0.8; bodyY = y - 19; expr = 'happy';
+      limbs.push([x, y - 9, x - 3, y], [x, y - 9, x + 3, y],
+                 [x - 4.5, y - 14, x - 7, y - 6], [x + 4.5, y - 14, x + 7, y - 6]);
+    } else if (d.idleKind === 'greet') {
+      const bow = Math.sin(Math.max(0, (50 - d.idle)) / 50 * Math.PI) * 4;
+      headX = x + d.dir * bow; headY = y - 27 + bow * 0.7; bodyY = y - 20 + bow * 0.4;
+      expr = 'happy';
+      limbs.push([x, y - 9, x - 3, y], [x, y - 9, x + 3, y],
+                 [x - 4.5, y - 15 + bow * 0.4, x - 6.5 + d.dir * bow * 0.5, y - 7],
+                 [x + 4.5, y - 15 + bow * 0.4, x + 6.5 + d.dir * bow * 0.5, y - 7]);
     } else { // look: きょろきょろ見回す
       headX = x + Math.sin(d.anim * 0.045) * 2.5;
-      ctx.moveTo(x, y - 10); ctx.lineTo(x - 3, y);
-      ctx.moveTo(x, y - 10); ctx.lineTo(x + 3, y);
-      ctx.moveTo(x - 4, y - 16); ctx.lineTo(x - 6, y - 8);
-      ctx.moveTo(x + 4, y - 16); ctx.lineTo(x + 6, y - 8);
+      limbs.push([x, y - 9, x - 3, y], [x, y - 9, x + 3, y],
+                 [x - 4.5, y - 15, x - 6.5, y - 7], [x + 4.5, y - 15, x + 6.5, y - 7]);
     }
-    ctx.stroke();
-    ctx.fillStyle = d.color;
-    ctx.beginPath(); ctx.roundRect(x - 5.5, bodyY, 11, 12, 4); ctx.fill();
-    ctx.fillStyle = '#ffe0bd';
-    ctx.beginPath(); ctx.arc(headX, headY, 6, 0, 6.29); ctx.fill();
-    ctx.fillStyle = d.color;
-    ctx.beginPath(); ctx.arc(headX, headY - 2, 6, 3.14, 6.29); ctx.fill();
-    return;
-  }
-
-  // 脚
-  ctx.beginPath();
-  ctx.moveTo(x, y - 10); ctx.lineTo(x - 3 + swing, y);
-  ctx.moveTo(x, y - 10); ctx.lineTo(x + 3 - swing, y);
-  ctx.stroke();
-  // 腕（落下中はバンザイ）
-  ctx.beginPath();
-  if (d.state === 'fall' && d.vy > 2) {
-    ctx.moveTo(x - 4, y - 16); ctx.lineTo(x - 8, y - 24);
-    ctx.moveTo(x + 4, y - 16); ctx.lineTo(x + 8, y - 24);
+  } else if (d.state === 'fall' && d.vy > 2) {
+    expr = 'surprise';
+    limbs.push([x, y - 9, x - 4 - swing, y], [x, y - 9, x + 4 + swing, y],
+               [x - 4.5, y - 15, x - 9, y - 24], [x + 4.5, y - 15, x + 9, y - 24]);
   } else {
     const as = walking ? Math.sin(d.phase) * 3 : 0;
-    ctx.moveTo(x - 4, y - 16); ctx.lineTo(x - 6, y - 8 + as);
-    ctx.moveTo(x + 4, y - 16); ctx.lineTo(x + 6, y - 8 - as);
+    limbs.push([x, y - 9 - bob, x - 3 + swing, y], [x, y - 9 - bob, x + 3 - swing, y],
+               [x - 4.5, y - 15 - bob, x - 6.5, y - 7 - bob + as],
+               [x + 4.5, y - 15 - bob, x + 6.5, y - 7 - bob - as]);
   }
+  // 手足
+  ctx.beginPath();
+  for (const [x1, y1, x2, y2] of limbs) { ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); }
   ctx.stroke();
-  // 体
+  // 靴（足先の丸）
+  ctx.fillStyle = '#7a5a44';
+  for (const i of [0, 1]) {
+    ctx.beginPath(); ctx.arc(limbs[i][2], limbs[i][3] - 1, 2.4, 0, 6.29); ctx.fill();
+  }
+  // 体（まるい服＋白い襟）
   ctx.fillStyle = d.color;
-  ctx.beginPath(); ctx.roundRect(x - 5.5, y - 21, 11, 12, 4); ctx.fill();
+  ctx.beginPath(); ctx.roundRect(x - 6.5, bodyY, 13, 13, 5.5); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.beginPath(); ctx.arc(x, bodyY + 1.5, 3.4, 0, Math.PI); ctx.fill();
   // 頭
-  ctx.fillStyle = '#ffe0bd';
-  ctx.beginPath(); ctx.arc(x, y - 26, 6, 0, 6.29); ctx.fill();
-  // 帽子
-  ctx.fillStyle = d.color;
-  ctx.beginPath(); ctx.arc(x, y - 28, 6, 3.14, 6.29); ctx.fill();
+  drawHead(d, headX, headY, expr);
   // 驚きマーク
   if (d.surprise > 0) {
     ctx.fillStyle = '#e07b39';
     ctx.font = 'bold 16px sans-serif';
-    ctx.fillText('!', x + 8, y - 30);
+    ctx.fillText('!', x + 10, y - 34);
+  }
+  // 眠りの Zzz
+  if (d.idleKind === 'sleep') {
+    const t = (d.anim % 90) / 90;
+    ctx.fillStyle = `rgba(120,140,200,${0.9 - t * 0.7})`;
+    ctx.font = `bold ${11 + t * 7}px sans-serif`;
+    ctx.fillText('Z', headX + 9 + t * 6, headY - 8 - t * 16);
   }
 }
 
-// ===== 描画入力 =====
 let drawing = false, drawPts = [], downInfo = null;
-
 function ptr(e) {
   const r = cv.getBoundingClientRect();
   const x = e.clientX - r.left, y = e.clientY - r.top;
@@ -627,14 +824,14 @@ function ptr(e) {
 cv.addEventListener('pointerdown', e => {
   const p = ptr(e);
   downInfo = { x: p.x, y: p.y, time: performance.now() };
-  if (mode === 'pen' || mode === 'cloud' || mode === 'seed') { drawing = true; drawPts = [p]; }
+  if (mode === 'pen' || mode === 'cloud' || mode === 'seed' || mode === 'tramp') { drawing = true; drawPts = [p]; }
   else if (mode === 'erase') { drawing = true; eraseAt(p); }
   cv.setPointerCapture(e.pointerId);
 });
 cv.addEventListener('pointermove', e => {
   if (!drawing) return;
   const p = ptr(e);
-  if (mode === 'pen' || mode === 'cloud') {
+  if (mode === 'pen' || mode === 'cloud' || mode === 'tramp') {
     const last = drawPts[drawPts.length - 1];
     if (Math.hypot(p.x - last.x, p.y - last.y) > 5) drawPts.push(p);
   } else if (mode === 'erase') eraseAt(p);
@@ -652,10 +849,12 @@ cv.addEventListener('pointerup', e => {
       }
     }
   }
-  if (wasDrawing && mode === 'pen' && drawPts.length > 1) {
+  if (wasDrawing && (mode === 'pen' || mode === 'tramp') && drawPts.length > 1) {
     for (let i = 0; i < drawPts.length - 1; i++) {
       const a = drawPts[i], b = drawPts[i + 1];
-      if (Math.hypot(b.x - a.x, b.y - a.y) >= 4) segments.push(makeSeg(a.x, a.y, b.x, b.y));
+      if (Math.hypot(b.x - a.x, b.y - a.y) >= 4) {
+        segments.push(makeSeg(a.x, a.y, b.x, b.y, mode === 'tramp' ? 'tramp' : 'ground'));
+      }
     }
     userDrew = true;
   }
@@ -685,6 +884,7 @@ const TOOLS = {
   pen:   { btn: document.getElementById('btnPen'),   hint: '線：指で引くと足場になるよ。こびとをタップすると跳ねるよ。' },
   cloud: { btn: document.getElementById('btnCloud'), hint: '雲：円を描くと雲ができて雨が降るよ。雲の上には乗れるよ。' },
   seed:  { btn: document.getElementById('btnSeed'),  hint: '種：タップした場所に種をまくよ。雲の雨が当たると育つよ。' },
+  tramp: { btn: document.getElementById('btnTramp'), hint: 'バネ：指で引くとトランポリンになるよ。乗ると跳ねるよ。' },
   erase: { btn: document.getElementById('btnErase'), hint: '消しゴム：線や雲や植物をなでると消えるよ（床は消えないよ）。' }
 };
 const hintEl = document.getElementById('hint');
@@ -695,7 +895,13 @@ function setMode(m) {
 }
 for (const key in TOOLS) TOOLS[key].btn.onclick = () => setMode(key);
 document.getElementById('btnAdd').onclick = () => { if (dwarves.length < 14) spawnDwarf(); };
-document.getElementById('btnReset').onclick = () => { starterTerrain(); dwarves = []; clouds = []; rain = []; plants = []; for (let i = 0; i < 4; i++) spawnDwarf(); userDrew = false; };
+document.getElementById('btnReset').onclick = () => {
+  starterTerrain(); dwarves = []; clouds = []; rain = []; plants = [];
+  for (let i = 0; i < 4; i++) spawnDwarf();
+  userDrew = false;
+  try { localStorage.removeItem(SAVE_KEY); } catch (e) {}
+  saveWorld();
+};
 
 // ===== 画面サイズ =====
 function resize() {
@@ -723,21 +929,163 @@ function resize() {
 }
 window.addEventListener('resize', resize);
 
+// ===== 世界の保存（端末内 localStorage） =====
+// 座標はステージに対する割合(0〜1)で保存し、画面サイズが変わっても復元できる
+const SAVE_KEY = 'kobito-biyori-save-v1';
+function nx(x) { return (x - STAGE.l) / (STAGE.r - STAGE.l); }
+function ny(y) { return (y - STAGE.t) / (STAGE.b - STAGE.t); }
+function ux(v) { return STAGE.l + v * (STAGE.r - STAGE.l); }
+function uy(v) { return STAGE.t + v * (STAGE.b - STAGE.t); }
+function saveWorld() {
+  try {
+    const data = {
+      v: 1,
+      segs: segments.slice(1).map(s => [nx(s.x1), ny(s.y1), nx(s.x2), ny(s.y2), s.type]),
+      plants: plants.map(p => [nx(p.x), ny(p.y), p.growth, p.color]),
+      clouds: clouds.map(c => [nx(c.x), ny(c.baseY), c.w / (STAGE.r - STAGE.l)]),
+      dwarves: dwarves.map(d => [nx(d.x), ny(d.y), d.color, d.dir]),
+      weather: weather.kind,
+      phase: dayClock.phase
+    };
+    localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+  } catch (e) { /* 保存できない環境では黙って諦める */ }
+}
+function loadWorld() {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return false;
+    const data = JSON.parse(raw);
+    if (!data || data.v !== 1) return false;
+    starterTerrain();
+    for (const [x1, y1, x2, y2, type] of data.segs || []) {
+      segments.push(makeSeg(ux(x1), uy(y1), ux(x2), uy(y2), type));
+    }
+    plants = (data.plants || []).map(([x, y, growth, color]) => ({
+      x: ux(x), y: uy(y), seg: null, growth, color,
+      t: Math.random() * 6.28, phase: Math.random() * 6.28, falling: true, vy: 0
+    }));
+    clouds = (data.clouds || []).map(([x, y, wr]) => {
+      const w = Math.max(76, Math.min(190, wr * (STAGE.r - STAGE.l)));
+      return {
+        x: ux(x), y: uy(y), baseY: uy(y), w,
+        vx: (Math.random() < 0.5 ? -1 : 1) * (0.12 + Math.random() * 0.18),
+        phase: Math.random() * 6.28, t: 0, dx: 0, dy: 0
+      };
+    });
+    dwarves = [];
+    for (const [x, y, color, dir] of data.dwarves || []) {
+      spawnDwarf(ux(x));
+      const d = dwarves[dwarves.length - 1];
+      d.y = Math.min(uy(y), STAGE.b); d.color = color; d.dir = dir;
+      if (d.y < STAGE.b - 2) { d.state = 'fall'; d.seg = null; }
+    }
+    if (dwarves.length === 0) for (let i = 0; i < 4; i++) spawnDwarf();
+    if (data.weather) { weather.kind = data.weather; weather.intensity = 1; }
+    if (typeof data.phase === 'number') dayClock.phase = data.phase;
+    userDrew = segments.length > 1;
+    return true;
+  } catch (e) {
+    return false; // 壊れたデータなら初期状態で始める
+  }
+}
+setInterval(saveWorld, 3000);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') saveWorld();
+});
+
 // ===== メインループ =====
+let frameLabel = '';
 function frame() {
+  updateWeather();
   ctx.clearRect(0, 0, W, H);
-  // ステージ（遊べる範囲）の枠と地色
-  ctx.fillStyle = '#fffaf0';
+  // ステージ（遊べる範囲）の枠と地色（天気で色味が変わる）
+  const tint = {
+    sunny: '#fffaf0', cloudy: '#f2f0ea', rain: '#e8edf2', wind: '#f7f5ec'
+  }[weather.kind];
+  ctx.fillStyle = tint;
   ctx.beginPath(); ctx.roundRect(STAGE.l, STAGE.t, STAGE.r - STAGE.l, STAGE.b - STAGE.t, 12); ctx.fill();
   ctx.strokeStyle = '#d8c9a3'; ctx.lineWidth = 2; ctx.stroke();
+  // 空: 星（夜）、太陽と月の弧
+  const dk = darkness();
+  if (dk > 0.25) {
+    for (const s of STARS) {
+      const tw = 0.6 + 0.4 * Math.sin(performance.now() * 0.002 + s.tw);
+      ctx.fillStyle = `rgba(255,255,240,${(dk - 0.2) * tw})`;
+      ctx.beginPath();
+      ctx.arc(STAGE.l + s.x * (STAGE.r - STAGE.l), STAGE.t + s.y * (STAGE.b - STAGE.t), s.r, 0, 6.29);
+      ctx.fill();
+    }
+  }
+  const arcX = STAGE.l + 40 + ((dayClock.phase + 0.5) % 1) * (STAGE.r - STAGE.l - 80);
+  if (sunHeight() > -0.08 && weather.kind !== 'rain') {
+    const sy = STAGE.t + 66 - sunHeight() * 34;
+    const dim = weather.kind === 'cloudy' ? 0.35 : 0.9;
+    ctx.fillStyle = `rgba(255,205,80,${dim})`;
+    ctx.beginPath(); ctx.arc(arcX, sy, 15, 0, 6.29); ctx.fill();
+    ctx.strokeStyle = `rgba(255,180,60,${dim * 0.8})`; ctx.lineWidth = 3; ctx.lineCap = 'round';
+    for (let i = 0; i < 8; i++) {
+      const a = i / 8 * 6.29 + performance.now() * 0.0002;
+      ctx.beginPath();
+      ctx.moveTo(arcX + Math.cos(a) * 20, sy + Math.sin(a) * 20);
+      ctx.lineTo(arcX + Math.cos(a) * 26, sy + Math.sin(a) * 26);
+      ctx.stroke();
+    }
+  }
+  if (sunHeight() < 0.08 && weather.kind !== 'rain') {
+    const my = STAGE.t + 66 + sunHeight() * 34;
+    ctx.fillStyle = 'rgba(255,240,200,.95)';
+    ctx.beginPath(); ctx.arc(arcX, my, 13, 0, 6.29); ctx.fill();
+    ctx.fillStyle = tint;
+    ctx.beginPath(); ctx.arc(arcX + 6, my - 4, 11, 0, 6.29); ctx.fill();
+  }
+  // 天気の飾り: 風は流れ線
+  if (weather.kind === 'wind') {
+    ctx.strokeStyle = 'rgba(140,170,190,.55)'; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+    const t = performance.now() * 0.25;
+    for (let i = 0; i < 7; i++) {
+      const yy = STAGE.t + 40 + i * 62;
+      const xx = STAGE.l + ((t * (0.6 + i * 0.13) + i * 173) % (STAGE.r - STAGE.l + 120)) - 60;
+      const len = 42;
+      ctx.beginPath();
+      ctx.moveTo(weather.windDir > 0 ? xx : STAGE.r - (xx - STAGE.l), yy);
+      ctx.lineTo((weather.windDir > 0 ? xx : STAGE.r - (xx - STAGE.l)) + weather.windDir * len, yy);
+      ctx.stroke();
+    }
+  } else if (weather.kind === 'cloudy' || weather.kind === 'rain') {
+    ctx.fillStyle = weather.kind === 'rain' ? 'rgba(120,140,165,.30)' : 'rgba(160,170,180,.25)';
+    for (const [ox, oy, r] of [[60, 26, 30], [150, 18, 38], [260, 28, 32]]) {
+      ctx.beginPath(); ctx.arc(STAGE.l + ox, STAGE.t + oy, r, 0, 6.29); ctx.fill();
+    }
+  }
+  // 天気ラベル（昼夜つき。夜の暗幕の上に出すので描画は最後に回す）
+  frameLabel = `${WEATHER_LABEL[weather.kind]}　${dayLabel()}`;
   // 地形
   ctx.strokeStyle = '#8a6d3b'; ctx.lineWidth = 5; ctx.lineCap = 'round';
   for (const s of segments) {
+    if (s.type === 'tramp') continue;
     ctx.beginPath(); ctx.moveTo(s.x1, s.y1); ctx.lineTo(s.x2, s.y2); ctx.stroke();
   }
   ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 2;
   for (const s of segments) {
+    if (s.type === 'tramp') continue;
     ctx.beginPath(); ctx.moveTo(s.x1, s.y1 - 2); ctx.lineTo(s.x2, s.y2 - 2); ctx.stroke();
+  }
+  // バネ線（オレンジ＋白のジグザグ。跳ねた直後は少し沈む）
+  for (const s of segments) {
+    if (s.type !== 'tramp') continue;
+    if (s.squash > 0) s.squash--;
+    const dip = s.squash > 0 ? Math.sin(s.squash / 8 * Math.PI) * 4 : 0;
+    ctx.strokeStyle = '#e07b39'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(s.x1, s.y1 + dip); ctx.lineTo(s.x2, s.y2 + dip); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = 2;
+    ctx.beginPath();
+    const n = Math.max(2, Math.floor(s.len / 9));
+    for (let i = 0; i <= n; i++) {
+      const t = i / n;
+      const px = s.x1 + s.dx * t, py = s.y1 + s.dy * t + dip + (i % 2 ? -2.5 : 2.5);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
   }
   // 雲と雨
   updateClouds();
@@ -750,20 +1098,35 @@ function frame() {
   updatePlants();
   for (const p of plants) drawPlant(p);
   // 描画中のプレビュー
-  if (drawing && (mode === 'pen' || mode === 'cloud') && drawPts.length > 1) {
-    ctx.strokeStyle = mode === 'pen' ? 'rgba(224,123,57,.6)' : 'rgba(90,150,210,.65)';
+  if (drawing && (mode === 'pen' || mode === 'cloud' || mode === 'tramp') && drawPts.length > 1) {
+    ctx.strokeStyle = mode === 'cloud' ? 'rgba(90,150,210,.65)' : 'rgba(224,123,57,.6)';
     ctx.lineWidth = 4;
     ctx.beginPath(); ctx.moveTo(drawPts[0].x, drawPts[0].y);
     for (const p of drawPts) ctx.lineTo(p.x, p.y);
     ctx.stroke();
   }
   for (const d of dwarves) { updateDwarf(d); drawDwarf(d); }
+  // 夕焼け・夜の暗幕（世界全体に薄くかける）
+  const sh = sunHeight();
+  if (Math.abs(sh) < 0.28 && sh > -0.1) {
+    ctx.fillStyle = `rgba(255,140,70,${(0.28 - Math.abs(sh)) * 0.55})`;
+    ctx.beginPath(); ctx.roundRect(STAGE.l, STAGE.t, STAGE.r - STAGE.l, STAGE.b - STAGE.t, 12); ctx.fill();
+  }
+  if (dk > 0.02) {
+    ctx.fillStyle = `rgba(18,26,58,${dk * 0.52})`;
+    ctx.beginPath(); ctx.roundRect(STAGE.l, STAGE.t, STAGE.r - STAGE.l, STAGE.b - STAGE.t, 12); ctx.fill();
+  }
+  ctx.fillStyle = dk > 0.4 ? 'rgba(230,235,255,.9)' : 'rgba(90,74,66,.75)';
+  ctx.font = 'bold 13px sans-serif';
+  ctx.fillText(frameLabel, STAGE.l + 10, STAGE.t + 20);
   requestAnimationFrame(frame);
 }
 
 resize();
-starterTerrain();
-for (let i = 0; i < 4; i++) spawnDwarf();
+if (!loadWorld()) {
+  starterTerrain();
+  for (let i = 0; i < 4; i++) spawnDwarf();
+}
 frame();
 </script>
 </body>
